@@ -1,0 +1,524 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2025 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include <stdio.h>
+#include <stdint.h>
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
+TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
+
+UART_HandleTypeDef huart2;
+
+/* USER CODE BEGIN PV */
+volatile uint32_t pot_val = 1;            // raw ADC (1..4095)
+volatile uint32_t freq_sent = 1;          // integer Hz sent to TIM3
+volatile uint32_t measured_freq = 0;      // measured Hz from TIM2 (averaged)
+char msg[120];
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+/* ---------------- Helper: get timer clock in Hz ---------------------------*/
+static uint32_t GetTimerClockHz(TIM_HandleTypeDef *htim)
+{
+    RCC_ClkInitTypeDef clkcfg;
+    uint32_t pFLatency;
+    HAL_RCC_GetClockConfig(&clkcfg, &pFLatency);
+
+    uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
+    uint32_t pclk2 = HAL_RCC_GetPCLK2Freq();
+
+    /* TIM1,8,9,10,11 are on APB2 on many STM32; others on APB1 */
+    uint32_t instance = (uint32_t)htim->Instance;
+    if (instance == (uint32_t)TIM1 ||
+
+        instance == (uint32_t)TIM9 ||
+        instance == (uint32_t)TIM10 ||
+        instance == (uint32_t)TIM11)
+    {
+        if (clkcfg.APB2CLKDivider == RCC_HCLK_DIV1) return pclk2;
+        else return pclk2 * 2;
+    }
+    else
+    {
+        if (clkcfg.APB1CLKDivider == RCC_HCLK_DIV1) return pclk1;
+        else return pclk1 * 2;
+    }
+}
+
+
+/* ---------------- Function: set TIM3 frequency robustly (integer math) -----
+   - freq: desired frequency in Hz (>=1)
+   - chooses PSC and ARR so ARR fits in 16-bit and duty ~50%
+   - forces immediate update
+*/
+
+
+void Set_TIM3_Frequency(uint32_t freq)
+{
+    if (freq == 0) freq = 1;
+
+    uint32_t tclk = GetTimerClockHz(&htim3); /* timer input clock */
+    if (tclk == 0) return;
+
+    /* total division required = timer_clock / freq = (PSC+1)*(ARR+1) */
+    uint64_t total_div = (uint64_t)tclk / (uint64_t)freq;
+    if (total_div == 0) total_div = 1;
+
+    /* ARR is 16-bit (0..65535 -> ARR+1 up to 65536).
+       choose prescaler = ceil(total_div / 65536)
+    */
+    uint32_t presc = (uint32_t)((total_div + 65536ULL - 1ULL) / 65536ULL);
+    if (presc < 1) presc = 1;
+    if (presc > 0x10000U) presc = 0x10000U;
+
+    uint32_t arr_plus1 = (uint32_t)(total_div / presc);
+    if (arr_plus1 < 1) arr_plus1 = 1;
+    if (arr_plus1 > 0x10000U) arr_plus1 = 0x10000U;
+
+    uint32_t psc_reg = presc - 1;
+    uint32_t arr_reg = arr_plus1 - 1;
+
+    __HAL_TIM_SET_PRESCALER(&htim3, psc_reg);
+    __HAL_TIM_SET_AUTORELOAD(&htim3, arr_reg);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, (arr_reg + 1) / 2); /* 50% duty */
+
+    /* Force update immediately */
+    __HAL_TIM_SET_COUNTER(&htim3, 0);
+    htim3.Instance->EGR = TIM_EGR_UG;
+}
+
+
+
+/* ---------------- Input-capture callback with 10-edge averaging ---------- */
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM2 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_1)
+    {
+        static uint64_t sum_ticks = 0;
+        static uint16_t count = 0;
+        static uint32_t last = 0;
+
+        uint32_t now = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+        uint32_t diff;
+
+        /* TIM2 configured as 32-bit free-running (ARR=0xFFFFFFFF) - handle wrap */
+        if (now >= last) diff = now - last;
+        else diff = (0xFFFFFFFFUL - last) + now + 1UL;
+
+        last = now;
+
+        if (diff == 0) return; /* ignore spurious */
+
+        sum_ticks += diff;
+        count++;
+
+        if (count >= 10)  /* average over 10 edges */
+        {
+            uint32_t avg = (uint32_t)(sum_ticks / count); /* avg ticks per period */
+
+            uint32_t timer_clk = GetTimerClockHz(&htim2);
+            uint32_t prescaler = (htim2.Init.Prescaler) + 1U;
+            if (timer_clk == 0 || avg == 0) measured_freq = 0;
+            else
+            {
+                /* measured_freq = timer_clk / (prescaler * avg) */
+                uint64_t denom = (uint64_t)prescaler * (uint64_t)avg;
+                if (denom == 0) measured_freq = 0;
+                else measured_freq = (uint32_t)((uint64_t)timer_clk / denom);
+            }
+
+            /* reset for next average */
+            sum_ticks = 0;
+            count = 0;
+        }
+    }
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+    uint32_t last_print = 0;
+
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_USART2_UART_Init();
+  MX_ADC1_Init();
+  MX_TIM2_Init();
+  MX_TIM3_Init();
+  /* USER CODE BEGIN 2 */
+
+  // Start peripherals
+      HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);      // PWM out on TIM3 CH1 (PA6)
+      HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);   // Input capture TIM2 CH1 (PA0)
+      HAL_ADC_Start(&hadc1);                        // Start ADC (continuous mode)
+
+
+      HAL_Delay(20);
+          last_print = HAL_GetTick();
+
+          /* initial ADC read & set frequency */
+          if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK)
+          {
+              uint32_t raw = HAL_ADC_GetValue(&hadc1);
+              if (raw == 0) raw = 1;
+              pot_val = raw;
+          }
+          else pot_val = 1;
+
+
+
+          /* compute freq_sent = 20000 / pot_val (F1), clamp to 1..10000 */
+              uint32_t tmp = 20000U / pot_val;//change
+              if (tmp < 1U) tmp = 1U;
+              if (tmp > 10000U) tmp = 10000U;
+              freq_sent = tmp;
+              Set_TIM3_Frequency(freq_sent);
+
+
+
+
+
+
+
+
+
+
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+
+	  /* read ADC (poll) so changes apply immediately */
+	          if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK)
+	          {
+	              uint32_t raw = HAL_ADC_GetValue(&hadc1);
+	              if (raw == 0) raw = 1;
+	              pot_val = raw;
+	          }
+
+	          /* compute freq sent using F1: 20000 / pot_val  */
+	          tmp = 10000U / pot_val;//change
+	          if (tmp < 1U) tmp = 1U;
+	          if (tmp > 10000U) tmp = 10000U;
+	          /* only update timer if changed (reduces unnecessary EGR updates) */
+	          if (tmp != freq_sent)
+	          {
+	              freq_sent = tmp;
+	              Set_TIM3_Frequency(freq_sent);
+	          }
+
+	          /* print every 1000 ms (U3) */
+	          if ((HAL_GetTick() - last_print) >= 1000U)
+	          {
+	              /* copy volatile measured_freq safely into local */
+	              uint32_t measured_local = measured_freq;
+	              int len = snprintf(msg, sizeof(msg),
+	                                 "Pot: %lu | Freq Sent: %lu Hz | Measured: %lu Hz\r\n",
+	                                 (unsigned long)pot_val,
+	                                 (unsigned long)freq_sent,
+	                                 (unsigned long)measured_local);
+	              HAL_UART_Transmit(&huart2, (uint8_t *)msg, len, HAL_MAX_DELAY);
+	              last_print = HAL_GetTick();
+	          }
+
+	          HAL_Delay(10); /* short sleep to reduce CPU usage, still responsive */
+
+
+
+
+  }
+  /* USER CODE END 3 */
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    /* HSI on, no PLL */
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_OFF;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) Error_Handler();
+
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
+                                  RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI; /* 16 MHz */
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;     /* HCLK = 16 MHz */
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;      /* PCLK1 = 16 MHz */
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;      /* PCLK2 = 16 MHz */
+
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK) Error_Handler();
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+/* ADC1 init - PC1 -> ADC1_IN11 */
+static void MX_ADC1_Init(void)
+{
+    ADC_ChannelConfTypeDef sConfig = {0};
+
+    hadc1.Instance = ADC1;
+    hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV2;
+    hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+    hadc1.Init.ScanConvMode = DISABLE;
+    hadc1.Init.ContinuousConvMode = DISABLE; /* poll each loop */
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.NbrOfConversion = 1;
+    hadc1.Init.DMAContinuousRequests = DISABLE;
+    hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    if (HAL_ADC_Init(&hadc1) != HAL_OK) Error_Handler();
+
+    sConfig.Channel = ADC_CHANNEL_11; /* PC1 */
+    sConfig.Rank = 1;
+    sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) Error_Handler();
+}
+
+/**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+/* TIM2 init - Input Capture CH1 on PA0 (32-bit free run) */
+static void MX_TIM2_Init(void)
+{
+    TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+    TIM_IC_InitTypeDef sConfigIC = {0};
+
+    htim2.Instance = TIM2;
+    htim2.Init.Prescaler = 0;                 /* best resolution */
+    htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim2.Init.Period = 0xFFFFFFFFUL;         /* 32-bit free running */
+    htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_Base_Init(&htim2) != HAL_OK) Error_Handler();
+
+    sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK) Error_Handler();
+
+    if (HAL_TIM_IC_Init(&htim2) != HAL_OK) Error_Handler();
+
+    sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_RISING;
+    sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+    sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+    sConfigIC.ICFilter = 0;
+    if (HAL_TIM_IC_ConfigChannel(&htim2, &sConfigIC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
+}
+
+
+/**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+    TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+    TIM_MasterConfigTypeDef sMasterConfig = {0};
+    TIM_OC_InitTypeDef sConfigOC = {0};
+
+    htim3.Instance = TIM3;
+    htim3.Init.Prescaler = 15; /* initial prescaler */
+    htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim3.Init.Period = 99;    /* initial arr -> 1 MHz / (100) = 10 kHz if PSC=15 => timer_clk/( (PSC+1)*(ARR+1) ) */
+    htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_Base_Init(&htim3) != HAL_OK) Error_Handler();
+
+    sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK) Error_Handler();
+
+    if (HAL_TIM_PWM_Init(&htim3) != HAL_OK) Error_Handler();
+
+    sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+    sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+    if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK) Error_Handler();
+
+    sConfigOC.OCMode = TIM_OCMODE_PWM1;
+    sConfigOC.Pulse = 50; /* small default */
+    sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+    sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+    if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
+
+    HAL_TIM_MspPostInit(&htim3);
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+/* USART2 init (PA2 TX, PA3 RX) */
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance = USART2;
+    huart2.Init.BaudRate = 115200;
+    huart2.Init.WordLength = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits = UART_STOPBITS_1;
+    huart2.Init.Parity = UART_PARITY_NONE;
+    huart2.Init.Mode = UART_MODE_TX_RX;
+    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart2) != HAL_OK) Error_Handler();
+}
+
+
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOH_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin : B1_Pin */
+  GPIO_InitStruct.Pin = B1_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
